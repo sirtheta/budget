@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/sirtheta/budget/compare/budget-v1.0.2...budget-v1.0.3) (2026-12-06)
+
+
+### Miscellaneous Chores
+
+* release 1.0.3 ([#192](https://github.com/sirtheta/budget/issues/192)) ([7675e7f](https://github.com/sirtheta/budget/commit/7675e7f99936bf604f56cf698bc912bde940a76e))
+
 ## [1.0.2](https://github.com/sirtheta/budget/compare/budget-v1.0.1...budget-v1.0.2) (2026-11-19)
 
 

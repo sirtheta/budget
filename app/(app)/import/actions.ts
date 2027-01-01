@@ -8,7 +8,7 @@ import { requireEditor } from "@/lib/permissions";
 import { logAudit } from "@/lib/audit";
 import { config } from "@/lib/config";
 import { matchInvoicePayment } from "@/lib/invoicing";
-import { addDays, isValidDateString } from "@/lib/date";
+import { isValidDateString } from "@/lib/date";
 import { parseCamt053 } from "@/lib/import/camt";
 import { detectDelimiter, parseCsvStatement, previewRows, type CsvParseResult } from "@/lib/import/csv";
 import { findRenamedDuplicates, normalize, verifyImportHash, withHashes } from "@/lib/import/dedupe";
@@ -17,12 +17,7 @@ import { extractPdfLines } from "@/lib/import/pdf";
 import { layoutFromRow, parsePdfStatement } from "@/lib/import/pdf-parse";
 import { matchRule } from "@/lib/import/rules";
 import { createSafeMatcher } from "@/lib/import/safe-regex";
-import {
-  TRANSFER_MATCH_TOLERANCE_DAYS,
-  adoptTransferLeg,
-  applyAutoTransfer,
-  findAdoptableTransferLeg,
-} from "@/lib/transactions";
+import { adoptTransferLeg, applyAutoTransfer, planLegAdoptions } from "@/lib/transactions";
 import type { ParsedStatement } from "@/lib/import/types";
 import logger from "@/lib/logger";
 import { IMPORT_HISTORY_PAGE_SIZE } from "./history-constants";
@@ -169,18 +164,12 @@ export async function previewImportAction(
   if (!account) return { error: "Konto nicht gefunden." };
 
   const hashed = withHashes(accountId, statement.transactions);
-  const [existing, rules, adoptCandidates, historySuggestions] = await Promise.all([
+  const [existing, rules, historySuggestions] = await Promise.all([
     prisma.transaction.findMany({
       where: { importHash: { in: hashed.map((row) => row.hash) } },
       select: { importHash: true },
     }),
     prisma.importRule.findMany({ where: { isActive: true } }),
-    // Synthetic transfer legs on this account still waiting to be confirmed
-    // by a real import (see lib/transactions.ts applyAutoTransfer).
-    prisma.transaction.findMany({
-      where: { accountId, importHash: null, transferGroupId: { not: null } },
-      select: { id: true, date: true, amountCents: true },
-    }),
     loadHistoryCategorySuggestions(prisma),
   ]);
   const existingHashes = new Set(existing.map((row) => row.importHash));
@@ -193,34 +182,25 @@ export async function previewImportAction(
     : [];
   const transferAccountNames = new Map(transferAccounts.map((a) => [a.id, a.name]));
 
-  // Only fresh (non-duplicate) rows are ever committed, so only they can
-  // adopt a pending transfer leg — consumed in the same earliest-date-first
-  // order commitImportAction/findAdoptableTransferLeg apply, so at most one
-  // row per leg is marked adopted instead of every row within tolerance.
-  const unclaimedCandidates = [...adoptCandidates];
-  const adoptedHashes = new Set<string>();
-  for (const row of hashed) {
-    if (existingHashes.has(row.hash)) continue;
-    const matchIndex = unclaimedCandidates
-      .map((candidate, index) => ({ candidate, index }))
-      .filter(
-        ({ candidate }) =>
-          candidate.amountCents === row.amountCents &&
-          candidate.date >= addDays(row.date, -TRANSFER_MATCH_TOLERANCE_DAYS) &&
-          candidate.date <= addDays(row.date, TRANSFER_MATCH_TOLERANCE_DAYS)
-      )
-      .sort((a, b) => a.candidate.date.localeCompare(b.candidate.date))[0]?.index;
-    if (matchIndex !== undefined) {
-      unclaimedCandidates.splice(matchIndex, 1);
-      adoptedHashes.add(row.hash);
-    }
-  }
+  // Only fresh (non-duplicate) rows are ever committed, so only they can adopt
+  // a pending transfer leg. Same plan as commitImportAction makes.
+  const freshHashed = hashed.filter((row) => !existingHashes.has(row.hash));
+  const adoptions = await planLegAdoptions(
+    prisma,
+    accountId,
+    freshHashed.map((row) => ({
+      ...row,
+      transferAccountId: matchRule(rules, row)?.transferAccountId ?? null,
+    })),
+    rules
+  );
+  const adoptedHashes = new Set([...adoptions.keys()].map((index) => freshHashed[index].hash));
 
   // Fresh rows whose payment may already be booked under an older description.
   // Only bookings this file does not account for are candidates, so the
   // lookup is bounded to the file's own period.
   const renamedFrom = new Map<string, string>();
-  const freshForRename = hashed.filter((row) => !existingHashes.has(row.hash) && !adoptedHashes.has(row.hash));
+  const freshForRename = freshHashed.filter((row) => !adoptedHashes.has(row.hash));
   if (freshForRename.length > 0) {
     const dates = hashed.map((row) => row.date).sort();
     const candidates = await prisma.transaction.findMany({
@@ -279,7 +259,7 @@ export async function previewImportAction(
       _sum: { amountCents: true },
     });
     // priorSum already counts every synthetic transfer leg still waiting to
-    // be confirmed (see adoptCandidates above), so a fresh row that adopts
+    // be confirmed (see planLegAdoptions), so a fresh row that adopts
     // one at commit time must not be added again here — it updates that row
     // in place rather than creating a new one. adoptedHashes (computed above)
     // already reflects which row wins each leg, so the sum simply excludes
@@ -413,10 +393,12 @@ export async function commitImportAction(
       // by an earlier auto-transfer on this account, (b) trigger a new
       // auto-transfer to another account, or (c) land as a plain, possibly
       // categorised booking — see lib/transactions.ts for what each does.
-      for (const row of fresh) {
-        const adoptable = await findAdoptableTransferLeg(tx, accountId, row.amountCents, row.date);
-        if (adoptable) {
-          await adoptTransferLeg(tx, adoptable.id, {
+      const rules = await tx.importRule.findMany({ where: { isActive: true } });
+      const adoptions = await planLegAdoptions(tx, accountId, fresh, rules);
+      for (const [index, row] of fresh.entries()) {
+        const legId = adoptions.get(index);
+        if (legId !== undefined) {
+          await adoptTransferLeg(tx, legId, {
             date: row.date,
             description: row.description,
             counterparty: row.counterparty,

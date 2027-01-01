@@ -1,7 +1,14 @@
 import { randomUUID } from "crypto";
 import { holdingEntryStatement } from "@/lib/btc-history";
-import { Prisma, type PrismaClient, type Transaction, type TransactionSource } from "@prisma/client";
-import { addDays } from "@/lib/date";
+import {
+  Prisma,
+  type ImportRule,
+  type PrismaClient,
+  type Transaction,
+  type TransactionSource,
+} from "@prisma/client";
+import { addDays, daysBetween } from "@/lib/date";
+import { matchRule } from "@/lib/import/rules";
 
 /**
  * Accepted by the transfer-leg helpers below so they can run either
@@ -36,7 +43,7 @@ function atomic<T>(db: Db, fn: (tx: Prisma.TransactionClient) => Promise<T>): Pr
 
 /**
  * How many days apart the two legs of an auto-detected transfer (see
- * `applyAutoTransfer` / `findAdoptableTransferLeg`) may post on their
+ * `applyAutoTransfer` / `planLegAdoptions`) may post on their
  * respective accounts and still count as the same movement. Interbank
  * transfers (e.g. into Revolut or a credit card settlement) routinely clear a
  * day or two apart on each side's statement.
@@ -418,31 +425,109 @@ export async function deleteBtcPurchase(
 }
 
 /**
- * An existing, not-yet-real transfer leg that a freshly imported row could
- * belong to: created by an earlier `applyAutoTransfer` call as the synthetic
- * counterpart on the *other* account, it carries no `importHash` because no
- * statement has confirmed it yet. Matched on account, opposite-sign amount
- * and a date within `TRANSFER_MATCH_TOLERANCE_DAYS`.
+ * Whether the import rules allow a booking to be one side of a transfer
+ * between its own account and `counterAccountId`.
+ *
+ * Amount and date alone can't tell a standing order to a charity from a
+ * transfer of the same amount booked three days later. A rule can: one that
+ * assigns a category says the booking is no transfer at all, and one that names
+ * a different account says it belongs to another transfer. A booking no rule
+ * covers stays eligible.
  */
-export function findAdoptableTransferLeg(
+function rulesAllowTransfer(
+  rules: ImportRule[],
+  booking: Pick<Transaction, "accountId" | "date" | "amountCents" | "description" | "counterparty">,
+  counterAccountId: number | null
+): boolean {
+  const rule = matchRule(rules, {
+    date: booking.date,
+    amountCents: booking.amountCents,
+    description: booking.description,
+    counterparty: booking.counterparty,
+    bankReference: null,
+  });
+  if (!rule) return true;
+  if (rule.transferAccountId === null) return rule.categoryId === null;
+  // A rule naming the booking's own account is never applied, so it says nothing.
+  if (rule.transferAccountId === booking.accountId || counterAccountId === null) return true;
+  return rule.transferAccountId === counterAccountId;
+}
+
+function daysApart(a: string, b: string): number {
+  return Math.abs(daysBetween(a, b));
+}
+
+export interface AdoptionRow {
+  date: string;
+  amountCents: number;
+  description: string;
+  counterparty: string | null;
+  /** Counter account chosen for this row, by a rule or by the user in the preview. */
+  transferAccountId: number | null;
+}
+
+/**
+ * Decides which freshly imported rows belong to transfer legs that already
+ * exist on the account: legs created by an earlier `applyAutoTransfer` call as
+ * the synthetic counterpart of a booking on the *other* account, still without
+ * an `importHash` because no statement has confirmed them yet. Returns the leg
+ * id per row index.
+ *
+ * A pair needs the same amount, dates within `TRANSFER_MATCH_TOLERANCE_DAYS`,
+ * and a row whose counter account doesn't contradict the leg's. All rows are
+ * matched together, closest dates first: going row by row would let an earlier
+ * booking of the same amount take the leg a same-day booking belongs to.
+ */
+export async function planLegAdoptions(
   db: Db,
   accountId: number,
-  amountCents: number,
-  date: string
-): Promise<Transaction | null> {
-  return db.transaction.findFirst({
-    where: {
-      accountId,
-      importHash: null,
-      transferGroupId: { not: null },
-      amountCents,
-      date: {
-        gte: addDays(date, -TRANSFER_MATCH_TOLERANCE_DAYS),
-        lte: addDays(date, TRANSFER_MATCH_TOLERANCE_DAYS),
-      },
-    },
-    orderBy: { date: "asc" },
+  rows: AdoptionRow[],
+  rules: ImportRule[]
+): Promise<Map<number, number>> {
+  const plan = new Map<number, number>();
+  const legs = await db.transaction.findMany({
+    where: { accountId, importHash: null, transferGroupId: { not: null } },
+    select: { id: true, date: true, amountCents: true, transferGroupId: true },
   });
+  if (legs.length === 0) return plan;
+
+  const counterparts = await db.transaction.findMany({
+    where: {
+      transferGroupId: { in: legs.flatMap((leg) => leg.transferGroupId ?? []) },
+      accountId: { not: accountId },
+    },
+    select: { accountId: true, transferGroupId: true },
+  });
+  const counterAccounts = new Map(counterparts.map((row) => [row.transferGroupId, row.accountId]));
+
+  const pairs = rows.flatMap((row, index) =>
+    legs.flatMap((leg) => {
+      const distance = daysApart(leg.date, row.date);
+      if (leg.amountCents !== row.amountCents || distance > TRANSFER_MATCH_TOLERANCE_DAYS) return [];
+      const counterAccountId = counterAccounts.get(leg.transferGroupId) ?? null;
+      const chosen = row.transferAccountId === accountId ? null : row.transferAccountId;
+      const compatible =
+        chosen !== null
+          ? counterAccountId === null || chosen === counterAccountId
+          : rulesAllowTransfer(rules, { ...row, accountId }, counterAccountId);
+      return compatible ? [{ index, leg, distance }] : [];
+    })
+  );
+  pairs.sort(
+    (a, b) =>
+      a.distance - b.distance ||
+      a.leg.date.localeCompare(b.leg.date) ||
+      a.index - b.index ||
+      a.leg.id - b.leg.id
+  );
+
+  const claimed = new Set<number>();
+  for (const { index, leg } of pairs) {
+    if (plan.has(index) || claimed.has(leg.id)) continue;
+    plan.set(index, leg.id);
+    claimed.add(leg.id);
+  }
+  return plan;
 }
 
 /**
@@ -480,12 +565,13 @@ export interface AutoTransferInput {
  *
  * If a matching plain transaction already sits on the target account (it was
  * imported earlier and never categorised into this transfer), both rows are
- * linked as-is. Otherwise a synthetic counterpart leg is created immediately
+ * linked as-is — the one closest in date, leaving out bookings the import rules
+ * assign elsewhere (see `rulesAllowTransfer`). Otherwise a synthetic counterpart leg is created immediately
  * — same shape as manually booking "Neue Buchung → Umbuchung" — so the
  * transfer is complete and both balances are correct right away. It carries
  * no `importHash`, so a later real import of the target account's own
  * statement can adopt it instead of creating a duplicate (see
- * `findAdoptableTransferLeg`).
+ * `planLegAdoptions`).
  */
 export async function applyAutoTransfer(db: Db, input: AutoTransferInput): Promise<void> {
   const source = await db.transaction.findUnique({ where: { id: input.transactionId } });
@@ -498,7 +584,7 @@ export async function applyAutoTransfer(db: Db, input: AutoTransferInput): Promi
   const counterpartAmount = -source.amountCents;
   const groupId = randomUUID();
 
-  const candidate = await db.transaction.findFirst({
+  const candidates = await db.transaction.findMany({
     where: {
       accountId: input.targetAccountId,
       transferGroupId: null,
@@ -508,8 +594,13 @@ export async function applyAutoTransfer(db: Db, input: AutoTransferInput): Promi
         lte: addDays(source.date, TRANSFER_MATCH_TOLERANCE_DAYS),
       },
     },
-    orderBy: { date: "asc" },
+    orderBy: [{ date: "asc" }, { id: "asc" }],
   });
+  const rules =
+    candidates.length > 0 ? await db.importRule.findMany({ where: { isActive: true } }) : [];
+  const candidate = candidates
+    .filter((row) => rulesAllowTransfer(rules, row, source.accountId))
+    .sort((a, b) => daysApart(a.date, source.date) - daysApart(b.date, source.date))[0];
 
   await atomic(db, async (tx) => {
     await tx.transaction.update({

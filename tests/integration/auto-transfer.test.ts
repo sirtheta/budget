@@ -3,7 +3,7 @@ import type { PrismaClient } from "@prisma/client";
 import {
   adoptTransferLeg,
   applyAutoTransfer,
-  findAdoptableTransferLeg,
+  planLegAdoptions,
 } from "@/lib/transactions";
 import { createTestDb, seedBasics } from "./helpers";
 
@@ -19,6 +19,11 @@ beforeAll(async () => {
 });
 
 afterAll(async () => cleanup());
+
+async function adoptableLegId(accountId: number, amountCents: number, date: string) {
+  const row = { date, amountCents, description: "Gutschrift", counterparty: null, transferAccountId: null };
+  return (await planLegAdoptions(prisma, accountId, [row], [])).get(0) ?? null;
+}
 
 describe("applyAutoTransfer", () => {
   it("creates a synthetic counterpart leg when the target account has nothing matching", async () => {
@@ -134,7 +139,7 @@ describe("applyAutoTransfer", () => {
   });
 });
 
-describe("findAdoptableTransferLeg / adoptTransferLeg", () => {
+describe("planLegAdoptions / adoptTransferLeg", () => {
   it("finds a synthetic leg within the date tolerance and adopts real bank data into it", async () => {
     const trigger = await prisma.transaction.create({
       data: {
@@ -153,11 +158,11 @@ describe("findAdoptableTransferLeg / adoptTransferLeg", () => {
     // The synthetic leg posted same-day; the "real" Revolut statement later
     // shows it clearing two days after.
     const realDate = "2026-02-03";
-    const found = await findAdoptableTransferLeg(prisma, fixtures.savings.id, 30000, realDate);
+    const found = await adoptableLegId(fixtures.savings.id, 30000, realDate);
     expect(found).not.toBeNull();
 
     const before = await prisma.transaction.count();
-    await adoptTransferLeg(prisma, found!.id, {
+    await adoptTransferLeg(prisma, found!, {
       date: realDate,
       description: "Gutschrift Revolut",
       counterparty: "Max Muster",
@@ -170,7 +175,7 @@ describe("findAdoptableTransferLeg / adoptTransferLeg", () => {
     const after = await prisma.transaction.count();
     expect(after).toBe(before); // adopted in place, no new row
 
-    const adopted = await prisma.transaction.findUniqueOrThrow({ where: { id: found!.id } });
+    const adopted = await prisma.transaction.findUniqueOrThrow({ where: { id: found! } });
     expect(adopted.importHash).toBe("test-hash-adopt-1");
     expect(adopted.bankReference).toBe("REF-123");
     expect(adopted.source).toBe("Import");
@@ -194,7 +199,7 @@ describe("findAdoptableTransferLeg / adoptTransferLeg", () => {
       targetAccountId: fixtures.savings.id,
     });
 
-    expect(await findAdoptableTransferLeg(prisma, fixtures.savings.id, 4000, "2026-03-20")).toBeNull();
-    expect(await findAdoptableTransferLeg(prisma, fixtures.savings.id, 4001, "2026-03-01")).toBeNull();
+    expect(await adoptableLegId(fixtures.savings.id, 4000, "2026-03-20")).toBeNull();
+    expect(await adoptableLegId(fixtures.savings.id, 4001, "2026-03-01")).toBeNull();
   });
 });

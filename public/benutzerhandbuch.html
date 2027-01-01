@@ -730,6 +730,7 @@
 
       <h3 class="sub" id="import-regeln">Importregeln</h3>
       <p>Regeln ordnen künftigen Importen automatisch eine Kategorie zu — oder erkennen eine Gegenpartei (z.&nbsp;B. Revolut oder die Kreditkarte) als <strong>Umbuchung</strong> zu einem bestimmten Konto. Die Regel mit der kleinsten <strong>Priorität</strong> gewinnt, so kann eine spezifische Regel vor einer allgemeinen greifen. Jede Regel prüft ein Feld (Beschreibung, Gegenpartei oder beides) gegen ein Suchmuster, wahlweise eingeschränkt auf einen Betragsbereich oder ein Vorzeichen — praktisch, wenn dasselbe Muster sowohl auf eine Belastung als auch auf eine Gutschrift zutreffen könnte. <strong>«Auf offene Buchungen anwenden»</strong> wendet alle aktiven Regeln nachträglich auf bereits importierte, noch unkategorisierte Buchungen an.</p>
+      <p>Die beiden Seiten einer Umbuchung findet der Import über gleichen Betrag und höchstens fünf Tage Abstand; bei mehreren passenden Buchungen gewinnt die mit dem nächstliegenden Datum. Eine Buchung, der eine Regel eine Kategorie oder ein anderes Konto zuweist, wird dabei nicht verknüpft — eine Kategorie-Regel schützt also z.&nbsp;B. einen Dauerauftrag davor, mit einer gleich hohen Umbuchung verwechselt zu werden.</p>
 
       <h3 class="sub">Importverlauf</h3>
       <p>Jeder Import erscheint als eigene Zeile mit Datei, Konto, Zeitraum sowie importierter und übersprungener Anzahl. Über das Rückgängig-Symbol lässt sich ein ganzer Import als Einheit rückgängig machen — alle daraus entstandenen Buchungen werden dabei gelöscht.</p>

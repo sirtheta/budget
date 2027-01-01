@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.4](https://github.com/sirtheta/budget/compare/budget-v1.0.3...budget-v1.0.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **import:** match transfer legs by rule and closest date ([#217](https://github.com/sirtheta/budget/issues/217)) ([5bacb10](https://github.com/sirtheta/budget/commit/5bacb1063a3befda6a354b7463ca10be8563cb07))
+
 ## [1.0.3](https://github.com/sirtheta/budget/compare/budget-v1.0.2...budget-v1.0.3) (2026-12-06)
 
 
